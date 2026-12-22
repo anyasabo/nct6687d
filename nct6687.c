@@ -369,16 +369,48 @@ static const struct nct6687_fan_config nct6687_fan_config_msi_alt[] = {
 	{.reg_rpm = 0x144, .reg_pwm = 0, .reg_pwm_write = 0, .label = "Pump Fan #2"},
 };
 
+/*
+ * ASRock boards with the NCT6686D EC (verified on B850I Lightning WiFi) do not
+ * act on the direct PWM registers at 0xA28-0xA2F.  Those read back a constant
+ * 0x80 and the EC rejects the configuration as invalid on CFG_DONE.  Instead
+ * the EC evaluates a 7-point fan curve per channel, based at 0x0B00 with a
+ * stride of 0x18:
+ *
+ *   base + 0x00 .. 0x06   7 temperature points (degrees C)
+ *   base + 0x08 .. 0x15   7 duty points (2 bytes each, value in the low byte)
+ *
+ * Verified against live hardware: interpolating the stored curve at the
+ * channel's source temperature exactly reproduces the duty the EC reports at
+ * 0x160 + index (three channels, three exact matches).
+ *
+ * reg_pwm_write therefore addresses the duty points, which every PWM write
+ * flattens to a single duty (see nct6687_target_points()).  The EC follows the
+ * curve only while the channel's manual-control bit is clear, so this driver
+ * keeps that bit clear and a flattened curve is what manual control means here.
+ */
+static const struct nct6687_fan_config nct6687_fan_config_asrock[] = {
+	{.reg_rpm = 0x140, .reg_pwm = 0x160, .reg_pwm_write = 0xB08, .label = "CPU Fan"},
+	{.reg_rpm = 0x142, .reg_pwm = 0x161, .reg_pwm_write = 0xB20, .label = "Pump Fan"},
+	{.reg_rpm = 0x144, .reg_pwm = 0x162, .reg_pwm_write = 0xB38, .label = "System Fan #1"},
+	{.reg_rpm = 0x146, .reg_pwm = 0x163, .reg_pwm_write = 0xB50, .label = "System Fan #2"},
+	{.reg_rpm = 0x148, .reg_pwm = 0x164, .reg_pwm_write = 0xB68, .label = "System Fan #3"},
+	{.reg_rpm = 0x14A, .reg_pwm = 0x165, .reg_pwm_write = 0xB80, .label = "System Fan #4"},
+	{.reg_rpm = 0x14C, .reg_pwm = 0x166, .reg_pwm_write = 0xB98, .label = "System Fan #5"},
+	{.reg_rpm = 0x14E, .reg_pwm = 0x167, .reg_pwm_write = 0xBB0, .label = "System Fan #6"},
+};
+
 enum nct6687_fan_config_type {
 	FAN_CONFIG_AUTO = 0, /* the board's fan map, chosen by nct6687_resolve_layout() */
 	FAN_CONFIG_DEFAULT,
 	FAN_CONFIG_MSI_ALT1, // some MSI B850, X870, and Z890 boards
+	FAN_CONFIG_ASROCK, // ASRock boards whose NCT6686D EC is curve-driven
 };
 
 static const char *const nct6687_fan_config_names[] = {
 	[FAN_CONFIG_AUTO] = "auto",
 	[FAN_CONFIG_DEFAULT] = "default",
 	[FAN_CONFIG_MSI_ALT1] = "msi_alt1",
+	[FAN_CONFIG_ASROCK] = "asrock",
 };
 
 /* What the driver knows about a board; nct6687_resolve_layout() applies it once at load. */
@@ -389,7 +421,7 @@ struct nct6687_board_data {
 	const struct voltage_reg (*voltage_overrides)[NCT6687_NUM_REG_VOLTAGE]; /* NULL: none */
 };
 
-/* Every board that is not in nct6687_msi_alt_boards. */
+/* Every board that is in neither nct6687_msi_alt_boards nor nct6687_asrock_boards. */
 static const struct nct6687_board_data nct6687_unlisted_board = {
 	.fan_config = FAN_CONFIG_DEFAULT,
 	.fan_channels = NCT6687_NUM_REG_FAN,
@@ -417,6 +449,11 @@ static const struct nct6687_board_data nct6687_b850_tomahawk_max = {
 	.fan_config = FAN_CONFIG_MSI_ALT1,
 	.fan_channels = NCT6687_NUM_REG_FAN,
 	.voltage_overrides = &nct6687_voltage_b850_tomahawk_max_overrides,
+};
+
+static const struct nct6687_board_data nct6687_asrock_curve = {
+	.fan_config = FAN_CONFIG_ASROCK,
+	.fan_channels = NCT6687_NUM_REG_FAN,
 };
 
 #define NCT6687_DMI_BOARD(_name) { \
@@ -505,6 +542,22 @@ static const struct dmi_system_id nct6687_msi_alt_boards[] = {
 	{},
 };
 
+/*
+ * ASRock boards whose NCT6686D EC needs fan_config=asrock.  Not every ASRock
+ * NCT6686D board does (the W790 WS R2.0 works with the default map), so only
+ * boards this has been verified on belong here; fan_config=asrock tests others.
+ */
+static const struct dmi_system_id nct6687_asrock_boards[] = {
+	{
+		.matches = {
+			DMI_MATCH(DMI_BOARD_VENDOR, "ASRock"),
+			DMI_MATCH(DMI_BOARD_NAME, "B850I Lightning WiFi"),
+		},
+		.driver_data = (void *)&nct6687_asrock_curve,
+	},
+	{},
+};
+
 static enum nct6687_fan_config_type nct6687_fan_config_type = FAN_CONFIG_AUTO;
 
 /* The fan map and voltage inputs in use, worked out once at load by nct6687_resolve_layout(). */
@@ -517,7 +570,8 @@ static struct {
 
 static void __init nct6687_resolve_layout(void)
 {
-	const struct dmi_system_id *match = dmi_first_match(nct6687_msi_alt_boards);
+	const struct dmi_system_id *match = dmi_first_match(nct6687_msi_alt_boards) ?:
+					    dmi_first_match(nct6687_asrock_boards);
 	const struct nct6687_board_data *board = &nct6687_unlisted_board;
 	bool chosen_by_board = nct6687_fan_config_type == FAN_CONFIG_AUTO;
 	const char *board_name = dmi_get_system_info(DMI_BOARD_NAME);
@@ -534,6 +588,9 @@ static void __init nct6687_resolve_layout(void)
 	if (nct6687_fan_config_type == FAN_CONFIG_MSI_ALT1) {
 		nct6687_layout.fans = nct6687_fan_config_msi_alt;
 		map_channels = ARRAY_SIZE(nct6687_fan_config_msi_alt);
+	} else if (nct6687_fan_config_type == FAN_CONFIG_ASROCK) {
+		nct6687_layout.fans = nct6687_fan_config_asrock;
+		map_channels = ARRAY_SIZE(nct6687_fan_config_asrock);
 	} else {
 		nct6687_layout.fans = nct6687_fan_config_default;
 		map_channels = ARRAY_SIZE(nct6687_fan_config_default);
@@ -558,6 +615,7 @@ static void __init nct6687_resolve_layout(void)
 	pr_info("active fan config=%s (%s), %u fan channels, MSI fan brute force %s, fan mask=0x%x, temp mask=0x%x, board \"%s\"\n",
 		nct6687_fan_config_names[nct6687_fan_config_type],
 		!chosen_by_board ? "set by fan_config" :
+		board == &nct6687_asrock_curve ? "listed ASRock board" :
 		match ? "listed MSI board" : "unlisted board",
 		nct6687_layout.fan_channels, msi_fan_brute_force ? "enabled" : "disabled",
 		fan_mask, temp_mask, board_name ?: "unknown");
@@ -588,7 +646,7 @@ static const struct kernel_param_ops nct6687_fan_config_op_ops = {
  * it into nct6687_layout once, before any device exists.
  */
 module_param_cb(fan_config, &nct6687_fan_config_op_ops, NULL, 0444);
-MODULE_PARM_DESC(fan_config, "Fan register mapping: auto (the board's map, the default), default or msi_alt1");
+MODULE_PARM_DESC(fan_config, "Fan register mapping: auto (the board's map, the default), default, msi_alt1 or asrock");
 
 /* ------------------------------------------------------- */
 
@@ -640,6 +698,14 @@ struct nct6687_data {
 
 	/* Remember extra register values over suspend/resume */
 	u8 hwm_cfg;
+	/*
+	 * Emulated manual state for curve-driven ASRock channels: true once a
+	 * flat curve has been written and verified, cleared when the channel is
+	 * restored.  Kept separate from saved[].saved, which is recorded before
+	 * the first write so a partial failure can still be undone.
+	 */
+	bool manual_active[NCT6687_NUM_REG_PWM];
+	u8 manual_pwm[NCT6687_NUM_REG_PWM];
 };
 
 struct nct6687_sio_data {
@@ -684,9 +750,15 @@ static bool nct6687_uses_msi_fan_curve(int index)
 	       msi_fan_brute_force;
 }
 
+/* Every channel of fan_config=asrock is driven by its fan curve. */
+static bool nct6687_uses_asrock_curve(void)
+{
+	return nct6687_fan_config_type == FAN_CONFIG_ASROCK;
+}
+
 /*
  * A fan's PWM target is its reg_pwm_write register, or with curve writes the
- * first register of all 7 points of the MSI fan curve.
+ * first register of all 7 points of the MSI or ASRock fan curve.
  *
  * On some MSI boards with NCT6687D, system fans (index >= 2) only respond
  * to changes in the fan curve registers, not to direct PWM writes.
@@ -704,7 +776,8 @@ static bool nct6687_uses_msi_fan_curve(int index)
  */
 static unsigned int nct6687_target_points(int index)
 {
-	return nct6687_uses_msi_fan_curve(index) ? NCT6687_FAN_CURVE_POINTS : 1;
+	return nct6687_uses_msi_fan_curve(index) || nct6687_uses_asrock_curve() ?
+	       NCT6687_FAN_CURVE_POINTS : 1;
 }
 
 static u16 nct6687_target_register(int index, unsigned int point)
@@ -800,9 +873,19 @@ static void nct6687_update_voltage(struct nct6687_data *data)
 	pr_debug("nct6687_update_voltage\n");
 }
 
-static enum pwm_enable nct6687_pwm_enable_of(u8 ctrl_mode, int index)
+/*
+ * A set manual-control bit is manual control on every board.  The ASRock curve
+ * is followed only with the bit clear, so there this driver keeps it clear and
+ * a channel it holds (with a flattened curve) is in manual control as well.
+ */
+static enum pwm_enable nct6687_pwm_enable_of(const struct nct6687_data *data, u8 ctrl_mode,
+					     int index)
 {
-	return (ctrl_mode & BIT(index)) ? manual_mode : auto_mode;
+	if ((ctrl_mode & BIT(index)) ||
+	    (nct6687_uses_asrock_curve() && data->manual_active[index]))
+		return manual_mode;
+
+	return auto_mode;
 }
 
 static void nct6687_update_fans(struct nct6687_data *data)
@@ -830,7 +913,7 @@ static void nct6687_update_fans(struct nct6687_data *data)
 			continue;
 
 		data->pwm[i] = nct6687_read(data, NCT6687_REG_PWM(i));
-		data->pwm_enable[i] = nct6687_pwm_enable_of(ctrl_mode, i);
+		data->pwm_enable[i] = nct6687_pwm_enable_of(data, ctrl_mode, i);
 
 		pr_debug("%s[%d], pwm=%d", __func__, i, data->pwm[i]);
 	}
@@ -958,22 +1041,43 @@ static void nct6687_write_manual_bit(struct nct6687_data *data, int index, bool 
 	nct6687_write(data, NCT6687_REG_FAN_CTRL_MODE, mode);
 }
 
+/* The manual-control bit that gives manual_control; the ASRock curve needs it clear. */
+static bool nct6687_manual_bit(bool manual_control)
+{
+	return manual_control && !nct6687_uses_asrock_curve();
+}
+
 /*
  * Re-reads the channel's cached PWM state after this driver changed it, so a
  * read never returns the state from before the change, and returns true when
- * the channel's control mode is manual_control.
+ * the channel's manual-control bit is manual_bit.  Called after the
+ * configuration handshake, so it also catches a bit the EC changed on CFG_DONE.
  */
-static bool nct6687_refresh_fan_state(struct nct6687_data *data, int index, bool manual_control)
+static bool nct6687_refresh_fan_state(struct nct6687_data *data, int index, bool manual_bit)
 {
+	u8 ctrl_mode;
+
 	data->pwm[index] = nct6687_read(data, NCT6687_REG_PWM(index));
-	data->pwm_enable[index] = nct6687_pwm_enable_of(nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE),
-							index);
-	if ((data->pwm_enable[index] == manual_mode) != manual_control) {
+	ctrl_mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE);
+	data->pwm_enable[index] = nct6687_pwm_enable_of(data, ctrl_mode, index);
+	if (!!(ctrl_mode & BIT(index)) != manual_bit) {
 		pr_err("Failed to verify fan %d control mode\n", index);
 		return false;
 	}
 
 	return true;
+}
+
+/*
+ * Ends this driver's manual-control session on the channel, once its
+ * manual-control bit is verified to be manual_bit.  From then on pwm_enable
+ * follows that bit alone, also on the ASRock curve.
+ */
+static void nct6687_end_fan_control(struct nct6687_data *data, int index, bool manual_bit)
+{
+	data->saved[index].saved = false;
+	data->manual_active[index] = false;
+	data->pwm_enable[index] = manual_bit ? manual_mode : auto_mode;
 }
 
 /*
@@ -1030,38 +1134,55 @@ static bool nct6687_restore_fan_control(struct nct6687_data *data, int index)
 	if (!nct6687_refresh_fan_state(data, index, saved->manual_control))
 		return false;
 
-	saved->saved = false;
+	nct6687_end_fan_control(data, index, saved->manual_control);
 
 	return true;
 }
 
-static int nct6687_write_pwm(struct device *dev, int index, long val)
+/* Takes manual control of the channel at duty val; called with update_lock held. */
+static bool nct6687_set_pwm(struct nct6687_data *data, int index, u8 val)
 {
-	struct nct6687_data *data = dev_get_drvdata(dev);
 	u8 target[NCT6687_FAN_CURVE_POINTS];
 	bool success;
 
-	if (val < 0 || val > 255 || index >= NCT6687_NUM_REG_FAN)
-		return -EINVAL;
-
-	mutex_lock(&data->update_lock);
-
-	if (!start_fan_cfg_update(data)) {
-		mutex_unlock(&data->update_lock);
-		return -EIO;
-	}
+	if (!start_fan_cfg_update(data))
+		return false;
 
 	nct6687_save_fan_control(data, index);
-	nct6687_write_manual_bit(data, index, true);
+	nct6687_write_manual_bit(data, index, nct6687_manual_bit(true));
 	memset(target, val, sizeof(target));
 	success = nct6687_write_target(data, index, target);
 
 	if (!finish_fan_cfg_update(data))
 		success = false;
 
-	if (!nct6687_refresh_fan_state(data, index, true))
+	if (!nct6687_refresh_fan_state(data, index, nct6687_manual_bit(true)))
 		success = false;
 
+	if (nct6687_uses_asrock_curve()) {
+		if (success) {
+			data->manual_pwm[index] = val;
+			data->manual_active[index] = true;
+			data->pwm_enable[index] = manual_mode;
+		} else if (!data->manual_active[index]) {
+			/* Undo any partial write; saved[] stays set if rollback also fails. */
+			nct6687_restore_fan_control(data, index);
+		}
+	}
+
+	return success;
+}
+
+static int nct6687_write_pwm(struct device *dev, int index, long val)
+{
+	struct nct6687_data *data = dev_get_drvdata(dev);
+	bool success;
+
+	if (val < 0 || val > 255 || index >= NCT6687_NUM_REG_FAN)
+		return -EINVAL;
+
+	mutex_lock(&data->update_lock);
+	success = nct6687_set_pwm(data, index, val);
 	mutex_unlock(&data->update_lock);
 
 	return success ? 0 : -EIO;
@@ -1081,7 +1202,18 @@ static int nct6687_write_pwm_enable(struct device *dev, int index, long val)
 	mutex_lock(&data->update_lock);
 
 	if (manual_control) {
-		if (!data->saved[index].saved) {
+		if (nct6687_uses_asrock_curve()) {
+			/*
+			 * No manual mode of its own: flatten the curve at the
+			 * held duty (repairing it after a failed write or
+			 * resume), or at the duty the EC drives now.
+			 */
+			u8 duty = data->manual_active[index] ?
+				  data->manual_pwm[index] :
+				  nct6687_read(data, NCT6687_REG_PWM(index));
+
+			success = nct6687_set_pwm(data, index, duty);
+		} else if (!data->saved[index].saved) {
 			if (!start_fan_cfg_update(data)) {
 				mutex_unlock(&data->update_lock);
 				return -EIO;
@@ -1093,15 +1225,17 @@ static int nct6687_write_pwm_enable(struct device *dev, int index, long val)
 		success = nct6687_restore_fan_pwm(data, index);
 	}
 
-	if (success) {
+	if (success && (!manual_control || !nct6687_uses_asrock_curve())) {
+		bool manual_bit = nct6687_manual_bit(manual_control);
+
 		/* auto_mode or NCT6687_LEGACY_AUTO_MODE clears the manual-control bit. */
-		nct6687_write_manual_bit(data, index, manual_control);
-		success = nct6687_refresh_fan_state(data, index, manual_control);
+		nct6687_write_manual_bit(data, index, manual_bit);
+		success = nct6687_refresh_fan_state(data, index, manual_bit);
 	}
 
 	/* An explicit auto request ends this driver's manual-control session. */
 	if (success && !manual_control)
-		data->saved[index].saved = false;
+		nct6687_end_fan_control(data, index, false);
 
 	mutex_unlock(&data->update_lock);
 
@@ -1460,10 +1594,25 @@ static int nct6687_suspend(struct device *dev)
 static int nct6687_resume(struct device *dev)
 {
 	struct nct6687_data *data = dev_get_drvdata(dev);
+	int i;
 
 	mutex_lock(&data->update_lock);
 
 	nct6687_write(data, NCT6687_HWM_CFG, data->hwm_cfg);
+
+	/*
+	 * pwm_enable of an ASRock channel this driver holds does not come from
+	 * the EC, so flatten its curve again in case the firmware reloaded its
+	 * own curve or set the manual-control bit while asleep.  Unchanged
+	 * points are not rewritten.  Elsewhere pwm_enable reads the EC's
+	 * manual-control bit and so already shows what the firmware left.
+	 */
+	for (i = 0; i < NCT6687_NUM_REG_FAN; i++) {
+		if (!nct6687_uses_asrock_curve() || !data->manual_active[i])
+			continue;
+		if (!nct6687_set_pwm(data, i, data->manual_pwm[i]))
+			dev_err(dev, "Failed to restore fan %d manual control after resume\n", i);
+	}
 
 	/* Force re-reading all values */
 	data->valid = false;

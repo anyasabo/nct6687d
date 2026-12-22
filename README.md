@@ -222,12 +222,19 @@ chip "nct6687-*"
   You can use custom labels and ignore inputs without setting this option if
   you can figure out their names (see which `*_label` contains builtin label).
 
-- **fan_config** (`auto`, `default`, `msi_alt1`) (default: `auto`) Changes fan configuration 
+- **fan_config** (`auto`, `default`, `msi_alt1`, `asrock`) (default: `auto`) Changes fan configuration 
   for RPM & PWM registers for motherboards with alternative chip configurations.
   
-  Motherboards which need this will show CPU/Pump RPMs but no data on System fans.
+  Motherboards which need `msi_alt1` will show CPU/Pump RPMs but no data on System fans.
 
-  `auto` selects `msi_alt1` for the supported MSI motherboards listed below and `default` for every other board. An explicit `default` or `msi_alt1` is always used as given, also on a listed board. After loading, `/sys/module/nct6687/parameters/fan_config` reads the configuration in use.
+  `auto` selects `msi_alt1` for the supported MSI motherboards listed below, `asrock` for the supported ASRock motherboards listed below and `default` for every other board. An explicit `default`, `msi_alt1` or `asrock` is always used as given, also on a listed board. After loading, `/sys/module/nct6687/parameters/fan_config` reads the configuration in use.
+
+  `asrock` selects the curve-based PWM mapping for ASRock boards whose NCT6686D EC ignores
+  the direct PWM registers (every `pwmN` write fails with `-EIO` otherwise). It is enabled
+  automatically for the supported ASRock boards listed below and can be forced with
+  `fan_config=asrock` to test other ASRock NCT6686D boards. See
+  [Fan control on ASRock NCT6686D boards](#fan-control-on-asrock-nct6686d-boards) for how
+  manual and automatic control behave with this mapping.
 
 - **msi_fan_brute_force** (bool) (default: false) **[BETA]**
   For MSI motherboards with `msi_alt1` configuration: When enabled, writes PWM values to all 7 fan 
@@ -313,6 +320,14 @@ chip "nct6687-*"
   | PRO Z890-S WIFI | MS-7E54 |
 </details>
 
+<details>
+  <summary>Supported ASRock boards for ("asrock")</summary>
+
+  | Board | DMI vendor / board name |
+  | --- | ---: |
+  | B850I Lightning WiFi | ASRock / B850I Lightning WiFi |
+</details>
+
 ## CONFIGURATION VIA SYSFS
 
 In order to be able to use this interface you need to know the path as which
@@ -387,9 +402,34 @@ echo 2 > pwm6_enable
 echo 1 > pwm6_enable
 ```
 
+### Fan control on ASRock NCT6686D boards
+
+With `fan_config=asrock` (auto-detected on the supported ASRock boards) the EC does not act
+on the direct PWM registers at all. It evaluates a 7-point fan curve per channel, and only
+while the channel's manual-control bit is clear, so the driver controls the fan by
+rewriting that curve and keeps the bit clear:
+
+ * **Manual** (`echo 1 > pwmN_enable`, or any write to `pwmN`): the driver saves the
+   firmware curve, then flattens all 7 points to a single duty. `pwmN_enable=1` on its own
+   holds the duty the EC is currently driving; a write to `pwmN` sets that duty. The fan now
+   ignores temperature, and `pwmN_enable` reads `1`.
+ * **Automatic** (`echo 2 > pwmN_enable`): the saved firmware curve is written back and the
+   EC's manual-control bit is cleared if it was set.
+ * **Unload or watchdog expiry**: see [Fan-control watchdog](#fan-control-watchdog); the
+   firmware curve and manual-control bit are restored to what they were before the driver's
+   first change to the channel.
+ * **Suspend/resume**: channels under manual control get their flat curve written again on
+   resume, in case the firmware reloaded its own curve while the system was asleep.
+
+If `pwmN_enable` already reads `1` right after loading the module, the EC's manual-control
+bit was left set (by firmware or a previous driver instance). In that state the EC ignores
+the curve and pins the fan at roughly 50%; `echo 2 > pwmN_enable` clears the bit and returns
+the fan to the firmware curve. Do this before writing `pwmN`, otherwise unloading the module
+puts the stale bit back.
+
 ### Fan-control watchdog
 
-Before its first change to a channel, the driver saves the channel's PWM target (all 7 curve points with `msi_fan_brute_force`) and control mode. The saved state is restored when userspace writes automatic mode to `pwmN_enable`, when the driver is unloaded, or when the fan-control watchdog expires.
+Before its first change to a channel, the driver saves the channel's PWM target (all 7 curve points with `msi_fan_brute_force` or `fan_config=asrock`) and control mode. The saved state is restored when userspace writes automatic mode to `pwmN_enable`, when the driver is unloaded, or when the fan-control watchdog expires.
 
 `fan_control_watchdog` (in the hwmon device folder) holds a manual-control lease. Writing a timeout from 1 to 300 seconds arms or refreshes it. If the lease expires, every channel changed since its last automatic-mode request is restored to its saved state; a channel that fails to restore is retried every second, and the file keeps reading the timeout until every channel is back. Writing `0` disarms the watchdog. A controlling daemon should refresh the lease independently of PWM value changes and disarm it only after returning all channels to automatic control. The lease is paused while the system is suspended and resumes with its remaining time after the device is active again.
 
@@ -468,7 +508,7 @@ nct6687: active fan config=msi_alt1 (listed MSI board), 8 fan channels, MSI fan 
 ```
 
 This line is always printed. It shows the fan configuration in use, why it was
-chosen (`listed MSI board`, `unlisted board`, or `set by fan_config`), the
+chosen (`listed MSI board`, `listed ASRock board`, `unlisted board`, or `set by fan_config`), the
 number of fan channels, both masks and the board name. Use it to confirm the
 right mapping is active.
 
@@ -488,3 +528,21 @@ If you have a non-MSI motherboard with this issue, try using module parameter `f
 > dmesg line above will reveal a stale forced setting at a glance.
 >
 > Reference: issue #167 (MSI MPG B650 CARBON WIFI, MS-7D74).
+
+### Fan control fails on ASRock boards
+On ASRock boards with the NCT6686D EC, RPM readings work but every write to `pwmN` fails
+with `-EIO` and `dmesg` shows:
+```
+nct6687: The device rejected new configuration as invalid
+```
+
+The `asrock` fan configuration fixes this and is detected automatically on the supported
+ASRock boards. Verify it in `dmesg` after loading the module:
+```
+nct6687: active fan config=asrock (listed ASRock board), 8 fan channels, MSI fan brute force disabled, fan mask=0x1ff, temp mask=0x7f, board "B850I Lightning WiFi"
+```
+
+On an ASRock NCT6686D board that is not listed, add `options nct6687 fan_config=asrock`
+to a `.conf` file in `/etc/modprobe.d/` and reload the module (or reboot), then report the
+result, including the DMI board name from `cat /sys/class/dmi/id/board_name`, so the board
+can be added to the list.
