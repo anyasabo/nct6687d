@@ -705,7 +705,15 @@ struct nct6687_data {
 	 * the first write so a partial failure can still be undone.
 	 */
 	bool manual_active[NCT6687_NUM_REG_PWM];
+	/* The last duty that nct6687_set_pwm() wrote and the EC accepted, on every board. */
 	u8 manual_pwm[NCT6687_NUM_REG_PWM];
+	/*
+	 * True while manual_pwm[] is the last write to the channel.  Cleared on a
+	 * failed write, at the end of manual control and on resume, and for all
+	 * channels when a handshake fails, so that the next write runs the full
+	 * configuration handshake.
+	 */
+	bool pwm_verified[NCT6687_NUM_REG_PWM];
 };
 
 struct nct6687_sio_data {
@@ -951,6 +959,12 @@ static bool nct6687_cfg_busy(struct nct6687_data *data)
 	       (nct6687_read(data, NCT6687_REG_FAN_PWM_COMMAND) & NCT6687_FAN_CFG_REQ);
 }
 
+/* After a failed handshake the EC's state is unknown, so no channel may skip the next one. */
+static void nct6687_clear_verified_pwm(struct nct6687_data *data)
+{
+	memset(data->pwm_verified, 0, sizeof(data->pwm_verified));
+}
+
 /* Returns true on success and false on timeout. */
 static bool start_fan_cfg_update(struct nct6687_data *data)
 {
@@ -968,6 +982,7 @@ static bool start_fan_cfg_update(struct nct6687_data *data)
 	if (read_poll_timeout(nct6687_cfg_busy, busy, !busy, USEC_PER_MSEC,
 			      USEC_PER_SEC, false, data)) {
 		pr_err("EC is stuck in configuration phase for too long\n");
+		nct6687_clear_verified_pwm(data);
 		return false;
 	}
 
@@ -979,6 +994,7 @@ static bool start_fan_cfg_update(struct nct6687_data *data)
 			      USEC_PER_MSEC, USEC_PER_SEC, false,
 			      data, NCT6687_REG_FAN_ENGINE_STS)) {
 		pr_err("Failed to gain access to fan configuration registers\n");
+		nct6687_clear_verified_pwm(data);
 		return false;
 	}
 
@@ -995,6 +1011,7 @@ static bool finish_fan_cfg_update(struct nct6687_data *data)
 	if ((engsts & NCT6687_FAN_CFG_LOCK) ||
 	    !(engsts & NCT6687_FAN_CFG_PHASE)) {
 		pr_warn("Fan registers are already not accessible\n");
+		nct6687_clear_verified_pwm(data);
 		return false;
 	}
 
@@ -1025,6 +1042,9 @@ static bool finish_fan_cfg_update(struct nct6687_data *data)
 		pr_warn("Fan registers are still accessible\n");
 		success = false;
 	}
+
+	if (!success)
+		nct6687_clear_verified_pwm(data);
 
 	return success;
 }
@@ -1077,6 +1097,7 @@ static void nct6687_end_fan_control(struct nct6687_data *data, int index, bool m
 {
 	data->saved[index].saved = false;
 	data->manual_active[index] = false;
+	data->pwm_verified[index] = false;
 	data->pwm_enable[index] = manual_bit ? manual_mode : auto_mode;
 }
 
@@ -1139,11 +1160,42 @@ static bool nct6687_restore_fan_control(struct nct6687_data *data, int index)
 	return true;
 }
 
+/*
+ * True when the last write of this driver set duty val and the EC accepted it,
+ * and the registers still hold it, so a write of val changes no register.  A
+ * fan daemon writes the same value at each tick (fan2go: every 200 ms).  The
+ * configuration handshake for such a write restarts the EC's ramp towards the
+ * target, which moves at about 5 PWM steps a second, so with frequent writes
+ * the fan does not reach the target.
+ */
+static bool nct6687_pwm_unchanged(struct nct6687_data *data, int index, u8 val)
+{
+	bool manual_bit = nct6687_manual_bit(true);
+	u8 target[NCT6687_FAN_CURVE_POINTS];
+	unsigned int i;
+
+	if (!data->pwm_verified[index] || data->manual_pwm[index] != val)
+		return false;
+	if (!!(nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE) & BIT(index)) != manual_bit)
+		return false;
+
+	nct6687_read_target(data, index, target);
+	for (i = 0; i < nct6687_target_points(index); i++) {
+		if (target[i] != val)
+			return false;
+	}
+
+	return true;
+}
+
 /* Takes manual control of the channel at duty val; called with update_lock held. */
 static bool nct6687_set_pwm(struct nct6687_data *data, int index, u8 val)
 {
 	u8 target[NCT6687_FAN_CURVE_POINTS];
 	bool success;
+
+	if (nct6687_pwm_unchanged(data, index, val))
+		return nct6687_refresh_fan_state(data, index, nct6687_manual_bit(true));
 
 	if (!start_fan_cfg_update(data))
 		return false;
@@ -1159,9 +1211,12 @@ static bool nct6687_set_pwm(struct nct6687_data *data, int index, u8 val)
 	if (!nct6687_refresh_fan_state(data, index, nct6687_manual_bit(true)))
 		success = false;
 
+	data->pwm_verified[index] = success;
+	if (success)
+		data->manual_pwm[index] = val;
+
 	if (nct6687_uses_asrock_curve()) {
 		if (success) {
-			data->manual_pwm[index] = val;
 			data->manual_active[index] = true;
 			data->pwm_enable[index] = manual_mode;
 		} else if (!data->manual_active[index]) {
@@ -1599,6 +1654,9 @@ static int nct6687_resume(struct device *dev)
 	mutex_lock(&data->update_lock);
 
 	nct6687_write(data, NCT6687_HWM_CFG, data->hwm_cfg);
+
+	/* The firmware can change the fan registers while asleep. */
+	nct6687_clear_verified_pwm(data);
 
 	/*
 	 * pwm_enable of an ASRock channel this driver holds does not come from
