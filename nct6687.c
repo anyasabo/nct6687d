@@ -730,7 +730,10 @@ struct nct6687_data {
 	 * the first write so a partial failure can still be undone.
 	 */
 	bool manual_active[NCT6687_NUM_REG_PWM];
+	/* The last duty that nct6687_set_pwm() wrote and the EC accepted, on every board. */
 	u8 manual_pwm[NCT6687_NUM_REG_PWM];
+	/* True when the last nct6687_set_pwm() of the channel succeeded with manual_pwm[]. */
+	bool pwm_verified[NCT6687_NUM_REG_PWM];
 
 	/* Automatic fan curve attributes, created at probe */
 	struct sensor_device_attribute_2 curve_sattrs[NCT6687_NUM_CURVE_ATTRS];
@@ -1125,6 +1128,7 @@ static void nct6687_end_fan_control(struct nct6687_data *data, int index, bool m
 {
 	data->saved[index].saved = false;
 	data->manual_active[index] = false;
+	data->pwm_verified[index] = false;
 	data->pwm_enable[index] = manual_bit ? manual_mode : auto_mode;
 }
 
@@ -1187,11 +1191,53 @@ static bool nct6687_restore_fan_control(struct nct6687_data *data, int index)
 	return true;
 }
 
+/*
+ * True when the EC already accepted duty val for the channel and the registers
+ * still hold it, so that a write of val needs no configuration handshake.
+ *
+ * The EC applies new targets only after a pause without a handshake on any
+ * channel (between 105 and 125 ms on MS-7E62).  A fan daemon that repeats
+ * unchanged values can otherwise hold all manual fans at their old speed.
+ */
+static bool nct6687_pwm_unchanged(struct nct6687_data *data, int index, u8 val)
+{
+	bool manual_bit = nct6687_manual_bit(true);
+	u8 target[NCT6687_FAN_CURVE_POINTS];
+	unsigned int i;
+	u8 engsts;
+
+	if (!data->pwm_verified[index] || data->manual_pwm[index] != val)
+		return false;
+
+	/* After a failed or rejected handshake on any channel, run a new one. */
+	engsts = nct6687_read(data, NCT6687_REG_FAN_ENGINE_STS);
+	if ((engsts & (NCT6687_FAN_CFG_PHASE | NCT6687_FAN_CFG_INVALID |
+		       NCT6687_FAN_CFG_CHECK_DONE | NCT6687_FAN_CFG_LOCK)) !=
+	    (NCT6687_FAN_CFG_CHECK_DONE | NCT6687_FAN_CFG_LOCK))
+		return false;
+	if (nct6687_read(data, NCT6687_REG_FAN_PWM_COMMAND) & NCT6687_FAN_CFG_REQ)
+		return false;
+
+	if (nct6687_read_manual(data, index) != manual_bit)
+		return false;
+
+	nct6687_read_target(data, index, target);
+	for (i = 0; i < nct6687_target_points(); i++) {
+		if (target[i] != val)
+			return false;
+	}
+
+	return true;
+}
+
 /* Takes manual control of the channel at duty val; called with update_lock held. */
 static bool nct6687_set_pwm(struct nct6687_data *data, int index, u8 val)
 {
 	u8 target[NCT6687_FAN_CURVE_POINTS];
 	bool success;
+
+	if (nct6687_pwm_unchanged(data, index, val))
+		return nct6687_refresh_fan_state(data, index, nct6687_manual_bit(true));
 
 	if (!start_fan_cfg_update(data))
 		return false;
@@ -1207,9 +1253,12 @@ static bool nct6687_set_pwm(struct nct6687_data *data, int index, u8 val)
 	if (!nct6687_refresh_fan_state(data, index, nct6687_manual_bit(true)))
 		success = false;
 
+	data->pwm_verified[index] = success;
+	if (success)
+		data->manual_pwm[index] = val;
+
 	if (nct6687_uses_asrock_curve()) {
 		if (success) {
-			data->manual_pwm[index] = val;
 			data->manual_active[index] = true;
 			data->pwm_enable[index] = manual_mode;
 		} else if (!data->manual_active[index]) {
@@ -1958,6 +2007,8 @@ static int nct6687_resume(struct device *dev)
 
 	nct6687_write(data, NCT6687_HWM_CFG, data->hwm_cfg);
 
+	/* The firmware can change the fan registers while asleep. */
+	memset(data->pwm_verified, 0, sizeof(data->pwm_verified));
 	nct6687_restore_curves(data);
 
 	/*
